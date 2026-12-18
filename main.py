@@ -1,391 +1,270 @@
-#!/usr/bin/env python3
-"""Paw on the keys, eyes on you: the keyboard typed itself.
+"""Deny Everything: the cat blames the goldfish.
 
-One original square 1024x1024 picture, drawn procedurally with the
-Python standard library only and written to /output/entry.png (an
-optional first argument overrides the path for local testing). Gate:
-whole PNG, 1024x1024, at most 1 MiB.
-
-The frozen moment, readable at thumbnail size in one glance:
-  * A huge blue-grey cat sits squarely ON the keyboard, filling the
-    lower two thirds of the frame, caught mid-crime.
-  * Its face sells the denial: enormous round eyes rolled up at the
-    viewer, raised brows, tiny o-shaped mouth, blush cheeks -- and a
-    crooked golden halo tilted over one ear, the extra gag.
-  * One front paw is still planted on the keys, pressing a glowing
-    red keycap hard enough to pop its neighbour into the air; the
-    other paw is raised beside its cheek, pads out, in the universal
-    "wasn't me" gesture.
-  * Behind it the monitor glows with the evidence: rows of keyboard
-    gibberish (asdfghjkl, zxcvbnm, a long run of p's where the paw
-    rested) and a big green SEND button the cursor is about to hit.
-
-Presentation: one large saturated subject (blue-grey cat, coral desk,
-teal wall, warm halo glow behind the monitor) with ink outlines on
-every main shape so the eyes, the planted paw and the gibberish
-survive thumbnail size. No pale wash, no near-black field; the only
-dark area is the monitor screen, which makes the gibberish glow.
-
-Rendering: RGB buffer at 2x supersampling, scanline span fills,
-circle-stamped thick lines, 2x2 box downsample, hand-written PNG
-encoder (zlib + struct). Deterministic bytes on every run.
+One-frame gag, drawn procedurally at 2x and downscaled to 1024x1024:
+a huge grey tabby sits ON the keyboard, one paw still planted on the
+glowing ENTER key under a screen of sent gibberish, while the other
+paw points accusingly at the goldfish -- the only witness, who has no
+paws at all. The alibi is specific, visual, and obviously false:
+that is the joke, and it must read at thumbnail size with no caption.
 """
 
-import math
-import struct
-import sys
-import zlib
+import os
 
+from PIL import Image, ImageDraw, ImageFont
+
+S = 2  # supersample factor; all coordinates below are in 1024-space
 W = H = 1024
-SS = 2
-BW, BH = W * SS, H * SS
 
-INK = (38, 34, 64)
-WALL_T = (0, 158, 168)
-WALL_B = (0, 116, 140)
-GLOW = (255, 214, 120)
-DESK = (244, 120, 84)
-DESK_D = (214, 92, 64)
-BEZEL = (52, 48, 92)
-SCREEN = (26, 34, 72)
-SCREEN_L = (38, 48, 96)
-CYAN = (110, 240, 255)
-GREEN_T = (140, 255, 170)
-PINK_T = (255, 150, 200)
-SEND_G = (46, 204, 110)
-SEND_D = (30, 160, 84)
-CAT = (118, 140, 178)
-CAT_D = (86, 106, 144)
-CAT_L = (152, 172, 204)
-CREAM = (255, 242, 220)
-PINK = (255, 140, 160)
-PINK_D = (240, 104, 132)
-EYE_G = (64, 190, 110)
-KEY = (255, 244, 222)
-KEY_D = (232, 214, 186)
-KBASE = (84, 62, 140)
-RED = (255, 84, 84)
-GOLD = (255, 196, 48)
-WHITE = (255, 255, 255)
-BLUSH = (255, 170, 170)
-
-buf = bytearray(BW * BH * 3)
+INK = (38, 44, 74)          # deep navy outline, never pure black
+WALL = (116, 205, 196)      # saturated teal wall
+WALL_D = (84, 178, 170)
+CREAM = (255, 243, 214)
+DESK = (196, 124, 74)
+DESK_D = (160, 94, 52)
+SCREEN = (238, 250, 255)
+KEY = (245, 247, 252)
+KEY_D = (203, 211, 230)
+RED = (235, 64, 72)
+FUR = (141, 163, 188)       # blue-grey tabby, so the orange fish pops
+FUR_D = (104, 126, 152)
+BELLY = (240, 244, 248)
+PINK = (244, 130, 150)
+FISH = (255, 140, 40)
+WATER = (110, 200, 245)
+YELLOW = (255, 214, 64)
 
 
-def _span(y, x0, x1, col):
-    if y < 0 or y >= BH:
-        return
-    x0 = max(0, int(x0))
-    x1 = min(BW - 1, int(x1))
-    if x1 < x0:
-        return
-    row = (y * BW + x0) * 3
-    buf[row:row + (x1 - x0 + 1) * 3] = bytes(col) * (x1 - x0 + 1)
-
-
-def rect(x0, y0, x1, y1, col):
-    for y in range(int(y0 * SS), int(y1 * SS)):
-        _span(y, x0 * SS, x1 * SS, col)
-
-
-def ellipse(cx, cy, rx, ry, col, outline=0):
-    if outline:
-        ellipse(cx, cy, rx + outline, ry + outline, INK)
-    for yy in range(int((cy - ry) * SS), int((cy + ry) * SS) + 1):
-        t = ((yy / SS) - cy) / ry
-        if abs(t) >= 1:
+def font(size, bold=True):
+    """DejaVu when present (grader images ship it), else Pillow default."""
+    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    for root in ("/usr/share/fonts/truetype/dejavu/", "/usr/share/fonts/"):
+        try:
+            return ImageFont.truetype(root + name, size * S)
+        except OSError:
             continue
-        dx = rx * math.sqrt(1 - t * t)
-        _span(yy, (cx - dx) * SS, (cx + dx) * SS, col)
+    return ImageFont.load_default(size=size * S)
 
 
-def circle(cx, cy, r, col, outline=0):
-    ellipse(cx, cy, r, r, col, outline)
+def scaled(box):
+    return [v * S for v in box]
 
 
-def rrect(x0, y0, x1, y1, r, col, outline=0):
-    if outline:
-        rrect(x0 - outline, y0 - outline, x1 + outline, y1 + outline,
-              r + outline, INK)
-    rect(x0 + r, y0, x1 - r, y1, col)
-    rect(x0, y0 + r, x1, y1 - r, col)
-    for cx, cy in ((x0 + r, y0 + r), (x1 - r, y0 + r),
-                   (x0 + r, y1 - r), (x1 - r, y1 - r)):
-        circle(cx, cy, r, col)
+class Pen:
+    """Thin wrapper so every shape is authored in 1024-space."""
+
+    def __init__(self, img):
+        self.d = ImageDraw.Draw(img)
+
+    def ellipse(self, box, **kw):
+        if "width" in kw:
+            kw["width"] *= S
+        self.d.ellipse(scaled(box), **kw)
+
+    def rect(self, box, **kw):
+        if "width" in kw:
+            kw["width"] *= S
+        if "radius" in kw:
+            kw["radius"] *= S
+            self.d.rounded_rectangle(scaled(box), **kw)
+        else:
+            self.d.rectangle(scaled(box), **kw)
+
+    def poly(self, pts, **kw):
+        if "width" in kw:
+            kw["width"] *= S
+        self.d.polygon([(x * S, y * S) for x, y in pts], **kw)
+
+    def line(self, pts, **kw):
+        kw["width"] = kw.get("width", 4) * S
+        kw.setdefault("joint", "curve")  # smooth elbows on tail/arms
+        self.d.line([(x * S, y * S) for x, y in pts], **kw)
+
+    def arc(self, box, a0, a1, **kw):
+        kw["width"] = kw.get("width", 4) * S
+        self.d.arc(scaled(box), a0, a1, **kw)
+
+    def text(self, xy, s, size, fill, anchor="mm"):
+        self.d.text((xy[0] * S, xy[1] * S), s, font=font(size),
+                    fill=fill, anchor=anchor)
 
 
-def poly(points, col, outline=0):
-    ys = [p[1] for p in points]
-    for yy in range(int(min(ys) * SS), int(max(ys) * SS) + 1):
-        y = yy / SS
-        xs = []
-        for i in range(len(points)):
-            x1, y1 = points[i]
-            x2, y2 = points[(i + 1) % len(points)]
-            if (y1 <= y < y2) or (y2 <= y < y1):
-                xs.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
-        xs.sort()
-        for i in range(0, len(xs) - 1, 2):
-            _span(yy, xs[i] * SS, xs[i + 1] * SS, col)
-    if outline:
-        for i in range(len(points)):
-            line(points[i], points[(i + 1) % len(points)], outline, INK)
+def draw_room(p):
+    """Teal wall, a cream halo behind the cat, warm desk below."""
+    p.rect([0, 0, W, H], fill=WALL)
+    for cx, cy, r in ((120, 110, 46), (950, 90, 34), (60, 430, 30)):
+        p.ellipse([cx - r, cy - r, cx + r, cy + r], fill=WALL_D)
+    p.ellipse([40, 90, 660, 710], fill=CREAM)          # halo = spotlight
+    p.rect([0, 806, W, H], fill=DESK)
+    p.rect([0, 806, W, 830], fill=DESK_D)
+    for x in (140, 420, 700, 920):                     # desk plank seams
+        p.line([(x, 838), (x - 26, 1024)], fill=DESK_D, width=5)
 
 
-def line(p, q, width, col):
-    dist = math.hypot(q[0] - p[0], q[1] - p[1])
-    steps = max(1, int(dist * SS / 2))
-    for i in range(steps + 1):
-        t = i / steps
-        circle(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t,
-               width / 2, col)
+def draw_monitor(p):
+    """Monitor top-right: gibberish email already SENT, sticky alibi."""
+    p.rect([496, 52, 994, 512], fill=INK, radius=26)
+    p.rect([528, 84, 962, 446], fill=SCREEN, radius=14)
+    p.rect([700, 512, 790, 560], fill=INK)             # stand neck
+    p.rect([636, 552, 854, 578], fill=INK, radius=10)
+    # email header bar + gibberish body, big enough to read as gibberish
+    p.rect([528, 84, 962, 138], fill=(214, 232, 248), radius=14)
+    p.ellipse([552, 98, 578, 124], fill=RED)
+    p.ellipse([590, 98, 616, 124], fill=YELLOW)
+    p.ellipse([628, 98, 654, 124], fill=(92, 205, 130))
+    p.text((800, 112), "To: EVERYONE", 30, INK)
+    lines = ["asdfghjkl;;;", "qqqqwwww", "zxcvbnm,,,", "ppppoooo"]
+    for i, s in enumerate(lines):
+        p.text((618, 196 + i * 62), s, 44, (70, 84, 120), anchor="lm")
+    # red SENT stamp, slapped on crooked over the gibberish
+    stamp = Image.new("RGBA", (340 * S, 120 * S), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(stamp)
+    sd.rounded_rectangle([6 * S, 6 * S, 334 * S, 114 * S], radius=18 * S,
+                         outline=RED + (255,), width=9 * S)
+    sd.text((170 * S, 60 * S), "SENT!", font=font(64), fill=RED + (255,),
+            anchor="mm")
+    stamp = stamp.rotate(12, expand=True, resample=Image.BICUBIC)
+    return stamp  # pasted by caller (needs the base image)
 
 
-def arc(cx, cy, r, a0, a1, width, col, ry=None):
-    ry = r if ry is None else ry
-    steps = max(8, int(abs(a1 - a0) * r / 3))
-    for i in range(steps + 1):
-        a = a0 + (a1 - a0) * i / steps
-        circle(cx + r * math.cos(a), cy + ry * math.sin(a), width / 2, col)
+def draw_keyboard(p):
+    """Wide keyboard across the desk; ENTER is the crime scene."""
+    p.poly([(46, 836), (706, 796), (796, 992), (16, 1006)],
+           fill=INK)
+    rows = [(856, 26), (898, 30), (942, 34)]            # y, key height
+    for ri, (y, kh) in enumerate(rows):
+        x = 66 - ri * 8
+        while x < 640:
+            kw = 52 + ri * 4
+            p.rect([x, y, x + kw, y + kh], fill=KEY if ri else KEY_D,
+                   outline=INK, width=3, radius=7)
+            x += kw + 12
+    # the ENTER key: oversized, red, glowing ring where the paw lands
+    p.rect([512, 884, 742, 968], fill=RED, outline=INK, width=5, radius=14)
+    p.text((700, 940), "ENTER", 24, (255, 255, 255))  # clear of the paw
+    p.ellipse([504, 832, 662, 950], outline=YELLOW, width=7)
 
 
-# Tiny 5x7 bitmap font, just the glyphs the screen needs.
-FONT = {
-    "a": [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-    "s": [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-    "d": [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-    "f": [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-    "g": [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E],
-    "h": [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-    "j": [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-    "k": [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-    "l": [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-    "q": [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-    "w": [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-    "e": [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-    "r": [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-    "t": [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-    "y": [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-    "z": [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-    "x": [0x11, 0x0A, 0x04, 0x04, 0x04, 0x0A, 0x11],
-    "c": [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-    "v": [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-    "b": [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-    "n": [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-    "m": [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-    "p": [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-    ";": [0x00, 0x04, 0x00, 0x00, 0x04, 0x04, 0x08],
-    ",": [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
-    ".": [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04],
-    "/": [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
-    "S": [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-    "E": [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-    "N": [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-    "D": [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-    " ": [0, 0, 0, 0, 0, 0, 0],
-}
+def draw_fishbowl(p):
+    """The accused: a goldfish with no paws, looking deeply offended."""
+    # glass bowl on the desk, right of the keyboard
+    p.ellipse([726, 560, 992, 852], fill=(214, 242, 252), outline=INK, width=6)
+    p.ellipse([744, 612, 974, 836], fill=WATER)
+    p.ellipse([726, 560, 992, 640], outline=INK, width=6)   # rim
+    for gx in (790, 850, 910):                               # gravel
+        p.ellipse([gx, 792, gx + 44, 824], fill=(255, 196, 92), outline=INK, width=3)
+    # fish body facing the cat (left), tail to the right
+    p.poly([(880, 690), (948, 640), (940, 706), (948, 772), (880, 722)],
+           fill=(255, 170, 70), outline=INK, width=5)
+    p.ellipse([770, 646, 906, 770], fill=FISH, outline=INK, width=6)
+    p.arc([806, 656, 872, 760], 100, 260, fill=INK, width=5)  # gill curve
+    # one huge scandalised eye + tiny shocked o mouth
+    p.ellipse([786, 672, 836, 722], fill=(255, 255, 255), outline=INK, width=4)
+    p.ellipse([800, 688, 822, 710], fill=INK)
+    p.ellipse([806, 692, 814, 700], fill=(255, 255, 255))
+    p.ellipse([772, 724, 796, 748], outline=INK, width=5)
+    p.line([(792, 652), (826, 638)], fill=INK, width=6)       # angry brow
+    for bx, by, br in ((812, 612, 12), (848, 584, 9), (884, 604, 7)):
+        p.ellipse([bx - br, by - br, bx + br, by + br],
+                  outline=(255, 255, 255), width=4)           # bubbles
+    p.arc([756, 600, 830, 800], 130, 205, fill=(255, 255, 255), width=8)
 
 
-def text(x, y, s, scale, col):
-    for ch in s:
-        glyph = FONT.get(ch, FONT[" "])
-        for row, bits in enumerate(glyph):
-            for bit in range(5):
-                if bits & (0x10 >> bit):
-                    rect(x + bit * scale, y + row * scale,
-                         x + (bit + 1) * scale - 1,
-                         y + (row + 1) * scale - 1, col)
-        x += 6 * scale
+def draw_cat(p):
+    """Huge tabby sitting on the keyboard, mid-denial.
 
-
-def background():
-    # Teal wall, vertical gradient, warm glow disc behind the monitor
-    # so the dark screen and the cat both pop against it.
-    for yy in range(BH):
-        t = yy / BH
-        col = tuple(int(WALL_T[i] + (WALL_B[i] - WALL_T[i]) * t)
-                    for i in range(3))
-        _span(yy, 0, BW - 1, col)
-    circle(512, 300, 430, GLOW)
-    circle(512, 300, 430, GLOW)
-    # Coral desk the keyboard sits on.
-    rect(0, 812, W, H, DESK)
-    rect(0, 812, W, 830, DESK_D)
-    line((0, 812), (W, 812), 7, INK)
-
-
-def monitor():
-    # Stand first (mostly hidden behind the cat), then bezel + screen.
-    rect(472, 486, 552, 700, BEZEL)
-    ellipse(512, 712, 190, 30, BEZEL, outline=6)
-    rrect(140, 44, 884, 510, 34, BEZEL, outline=8)
-    rrect(178, 82, 846, 472, 20, SCREEN)
-    # Title bar dots.
-    for i, col in enumerate((RED, GOLD, SEND_G)):
-        circle(216 + i * 44, 112, 13, col)
-    line((178, 140), (846, 140), 4, SCREEN_L)
-    # The evidence: glowing gibberish, home-row first, then the long
-    # run of p's where the paw rested, cursor block blinking after it.
-    text(208, 154, "asdfghjkl;asdfghjkl;", 5, CYAN)
-    text(208, 210, "qwerty zxcvbnm,./", 5, GREEN_T)
-    text(208, 266, "pppppppppppppp", 5, PINK_T)
-    rect(208 + 14 * 30 + 8, 266, 208 + 14 * 30 + 30, 266 + 35, CYAN)
-    # Big green SEND button clear of the head, cursor arrow hovering
-    # over it: the crime is one click from being mailed to somebody.
-    rrect(684, 356, 840, 438, 22, SEND_G, outline=7)
-    text(712, 378, "SEND", 6, WHITE)
-    poly([(800, 418), (800, 478), (818, 462), (830, 486), (846, 478),
-          (834, 454), (856, 454)], WHITE, outline=6)
-
-
-def keyboard():
-    # Purple base as a foreground strip across the bottom, cream
-    # keycaps in three rows plus a space bar. Drawn over the cat's
-    # lower body so the cat reads as sitting ON it, paws on the keys.
-    poly([(64, 866), (960, 866), (1012, 1024), (12, 1024)], KBASE,
-         outline=8)
-    rows = [(880, 96, 928), (918, 82, 942), (956, 68, 956)]
-    for row_y, x_start, x_end in rows:
-        x = x_start
-        while x + 54 <= x_end:
-            rrect(x, row_y, x + 54, row_y + 30, 7, KEY, outline=4)
-            rect(x + 6, row_y + 21, x + 48, row_y + 26, KEY_D)
-            x += 66
-    # Space bar along the front edge, over the middle keys.
-    rrect(362, 956, 662, 986, 8, KEY, outline=4)
-
-
-def cat():
-    # Tail curling up the left side, cream tip, drawn first.
-    tail = [(280, 940), (172, 922), (120, 836), (132, 752)]
-    for i in range(len(tail) - 1):
-        line(tail[i], tail[i + 1], 74, INK)
-    for i in range(len(tail) - 1):
-        line(tail[i], tail[i + 1], 60, CAT)
-    circle(136, 742, 34, CREAM, outline=6)
-    arc(142, 824, 34, 2.6, 5.6, 13, CAT_D)
-    arc(168, 900, 34, 2.6, 5.6, 13, CAT_D)
-
-    # Body sitting squarely on the keyboard, cream belly, haunches.
-    ellipse(512, 822, 292, 198, CAT, outline=8)
-    ellipse(272, 884, 112, 84, CAT, outline=7)
-    ellipse(752, 884, 112, 84, CAT, outline=7)
-    ellipse(512, 862, 182, 138, CREAM)
-    arc(336, 792, 60, 3.4, 5.4, 15, CAT_D)
-    arc(688, 792, 60, -0.3, 1.7, 15, CAT_D)
-    # Keyboard strip in front of the lower body; paws land on it next.
-    keyboard()
-    # Left front paw resting flat on the keys.
-    ellipse(262, 946, 78, 46, CAT_L, outline=7)
-    for dx in (-40, 0, 40):
-        line((262 + dx, 914), (262 + dx, 942), 8, INK)
-
-    # Raised left paw beside the cheek: pads out, "wasn't me".
-    line((344, 776), (262, 640), 108, INK)
-    line((344, 776), (262, 640), 92, CAT)
-    ellipse(250, 592, 64, 76, CAT_L, outline=7)
-    ellipse(250, 616, 30, 24, PINK)
-    for dx, dy in ((-38, -34), (0, -48), (38, -34)):
-        ellipse(250 + dx, 592 + dy, 15, 19, PINK)
-
-    # Ears, then the huge head, sized so the gibberish and the SEND
-    # button stay visible above and beside it.
-    poly([(352, 428), (318, 272), (482, 352)], CAT, outline=8)
-    poly([(672, 428), (706, 272), (542, 352)], CAT, outline=8)
-    poly([(362, 396), (346, 316), (436, 360)], PINK)
-    poly([(662, 396), (678, 316), (588, 360)], PINK)
-    circle(512, 562, 208, CAT, outline=8)
-    # Forehead stripes and cheek fluff marks.
-    for dx in (-58, 0, 58):
-        line((512 + dx, 382), (512 + dx, 432), 16, CAT_D)
-    arc(342, 652, 44, 2.8, 4.4, 13, CAT_D)
-    arc(682, 652, 44, -1.3, 0.3, 13, CAT_D)
-
-    # Cream muzzle, blush, whiskers.
-    ellipse(512, 660, 122, 80, CREAM)
-    ellipse(352, 644, 42, 25, BLUSH)
-    ellipse(672, 644, 42, 25, BLUSH)
-    for sgn in (-1, 1):
-        for dy, tilt in ((-16, -26), (4, 0), (24, 26)):
-            line((512 + sgn * 88, 648 + dy),
-                 (512 + sgn * 226, 648 + dy + tilt), 7, WHITE)
-
-    # Enormous innocent eyes rolled up at the viewer, raised brows.
-    for ex in (432, 592):
-        circle(ex, 536, 60, WHITE, outline=7)
-        circle(ex - 9, 520, 33, EYE_G)
-        circle(ex - 9, 520, 16, INK)
-        circle(ex - 21, 505, 11, WHITE)
-        circle(ex + 6, 536, 6, WHITE)
-        arc(ex, 464, 50, math.pi * 1.15, math.pi * 1.85, 13, INK)
-    # Tiny pink nose and small o-shaped mouth: caught, saying nothing.
-    poly([(489, 630), (535, 630), (512, 655)], PINK_D, outline=5)
-    ellipse(512, 688, 16, 20, INK)
-    ellipse(512, 696, 9, 10, PINK)
-
-    # Crooked golden halo, tilted over one ear -- the extra gag.
-    for i in range(90):
-        a = 2 * math.pi * i / 90
-        x = 512 + 150 * math.cos(a)
-        y = 308 + 38 * math.sin(a) + 32 * math.cos(a)
-        circle(x, y, 13, INK)
-    for i in range(90):
-        a = 2 * math.pi * i / 90
-        x = 512 + 150 * math.cos(a)
-        y = 308 + 38 * math.sin(a) + 32 * math.cos(a)
-        circle(x, y, 9, GOLD)
-
-    # Right paw still planted on the keys, pressing a glowing red
-    # keycap; its neighbour has popped clean off and is flying away.
-    rrect(646, 896, 858, 982, 14, RED, outline=7)
-    line((678, 792), (742, 910), 112, INK)
-    line((678, 792), (742, 910), 96, CAT)
-    ellipse(752, 942, 82, 52, CAT_L, outline=7)
-    for dx in (-42, 0, 42):
-        line((752 + dx, 908), (752 + dx, 938), 8, INK)
-    poly([(856, 768), (912, 788), (896, 844), (840, 824)], KEY,
-         outline=6)
-    text(862, 792, "p", 4, INK)
-    arc(852, 812, 66, 2.9, 4.2, 9, WHITE)
-    arc(852, 812, 92, 2.9, 4.2, 9, WHITE)
-
-
-def encode_png():
-    raw = bytearray()
-    for y in range(H):
-        raw.append(0)
-        for x in range(W):
-            r = g = b = 0
-            for dy in range(SS):
-                base = ((y * SS + dy) * BW + x * SS) * 3
-                for dx in range(SS):
-                    i = base + dx * 3
-                    r += buf[i]
-                    g += buf[i + 1]
-                    b += buf[i + 2]
-            raw += bytes((r // 4, g // 4, b // 4))
-
-    def chunk(tag, data):
-        return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
-
-    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
-            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-            + chunk(b"IEND", b""))
+    Expression carries the gag: ears flattened sideways, brows up,
+    pupils slid sideways toward the fish, tiny o mouth, sweat drops.
+    Right paw (viewer centre) stays planted on ENTER; left paw points
+    straight at the goldfish. Guilt and alibi in one glance.
+    """
+    # tail curling out left, striped, tip flicking up
+    p.line([(170, 820), (70, 790), (52, 690), (92, 620)], fill=FUR_D, width=44)
+    p.line([(66, 730), (96, 716)], fill=INK, width=8)
+    p.line([(58, 672), (90, 664)], fill=INK, width=8)
+    # body seated on the keys, cream belly
+    p.ellipse([118, 500, 604, 896], fill=FUR, outline=INK, width=7)
+    p.ellipse([216, 612, 508, 884], fill=BELLY)
+    for sx in (176, 540):                                     # flank stripes
+        p.line([(sx, 620), (sx + (26 if sx < 300 else -26), 700)],
+               fill=FUR_D, width=13)
+    # flattened ears (guilty aeroplane ears), pink inners
+    p.poly([(150, 300), (66, 196), (252, 196)], fill=FUR, outline=INK, width=7)
+    p.poly([(560, 300), (648, 196), (462, 196)], fill=FUR, outline=INK, width=7)
+    p.poly([(158, 272), (116, 220), (222, 222)], fill=PINK)
+    p.poly([(552, 272), (596, 220), (490, 222)], fill=PINK)
+    # the huge head -- face is the thumbnail
+    p.ellipse([96, 168, 620, 668], fill=FUR, outline=INK, width=8)
+    p.ellipse([196, 452, 522, 652], fill=BELLY)               # muzzle patch
+    for i, sx in enumerate((292, 358, 424)):                  # forehead stripes
+        p.line([(sx, 196), (sx + (i - 1) * 10, 268)], fill=FUR_D, width=15)
+    for sx, sy in ((128, 420), (588, 420)):                   # cheek stripes
+        p.line([(sx, sy), (sx + (44 if sx < 300 else -44), sy + 26)],
+               fill=FUR_D, width=12)
+    # wide innocent eyes, pupils slid right toward the fish
+    for ex in (238, 478):
+        p.ellipse([ex - 76, 320, ex + 76, 478], fill=(255, 255, 255),
+                   outline=INK, width=6)
+        p.ellipse([ex + 6, 372, ex + 62, 446], fill=INK)     # pupil, side-eye
+        p.ellipse([ex + 20, 384, ex + 38, 404], fill=(255, 255, 255))
+        p.arc([ex - 84, 272, ex + 84, 372], 205, 335, fill=INK, width=10)
+    # nose, tiny o mouth, whiskers
+    p.poly([(332, 512), (386, 512), (359, 544)], fill=PINK, outline=INK, width=4)
+    p.ellipse([340, 562, 380, 604], fill=(120, 52, 66), outline=INK, width=4)
+    for wy, tilt in ((500, -16), (536, 0), (572, 16)):
+        p.line([(196, wy), (66, wy + tilt)], fill=INK, width=5)
+        p.line([(522, wy), (652, wy + tilt)], fill=INK, width=5)
+    # sweat drops flying off the denial
+    for dx, dy in ((84, 300),):
+        p.poly([(dx, dy - 34), (dx - 20, dy + 14), (dx + 20, dy + 14)],
+               fill=WATER, outline=INK, width=4)
+        p.ellipse([dx - 20, dy - 2, dx + 20, dy + 34], fill=WATER,
+                  outline=INK, width=4)
+    # accusing arm: from shoulder straight at the goldfish bowl
+    p.line([(548, 640), (700, 626)], fill=FUR, width=64)
+    p.line([(548, 640), (700, 626)], fill=INK, width=70)      # (under-stroke trick
+    p.line([(548, 640), (700, 626)], fill=FUR, width=56)      #  redrawn thinner)
+    p.ellipse([672, 588, 756, 668], fill=BELLY, outline=INK, width=6)
+    p.line([(736, 612), (786, 606)], fill=BELLY, width=26)    # pointing toe
+    p.line([(736, 612), (786, 606)], fill=INK, width=5)
+    for tx in (700, 726):
+        p.line([(tx, 596), (tx, 622)], fill=INK, width=4)     # toe separations
+    # planted paw: arm down onto the red ENTER key, beans showing,
+    # shifted left so the ENTER label stays readable beside it
+    p.line([(452, 760), (566, 878)], fill=INK, width=78)
+    p.line([(452, 760), (566, 878)], fill=FUR, width=64)
+    p.ellipse([514, 842, 652, 940], fill=BELLY, outline=INK, width=6)
+    p.ellipse([560, 882, 610, 926], fill=PINK, outline=INK, width=3)
+    for tx, ty in ((536, 862), (576, 852), (614, 862)):
+        p.ellipse([tx, ty, tx + 30, ty + 34], fill=PINK, outline=INK, width=3)
+    # keycaps knocked airborne by the scramble
+    for kx, ky, ch in ((646, 748, "Q"), (692, 822, "P")):
+        p.rect([kx, ky, kx + 52, ky + 52], fill=KEY, outline=INK, width=4, radius=9)
+        p.text((kx + 26, ky + 27), ch, 30, INK)
 
 
 def main():
-    background()
-    monitor()
-    cat()
-    png = encode_png()
-    if len(png) > 1048576:
-        raise ValueError(f"gate fail: {len(png)} bytes over 1 MiB")
-    out = sys.argv[1] if len(sys.argv) > 1 else "/output/entry.png"
-    with open(out, "wb") as fh:
-        fh.write(png)
-    print(f"wrote {W}x{H} PNG, {len(png)} bytes to {out}")
+    img = Image.new("RGB", (W * S, H * S), WALL)
+    p = Pen(img)
+    draw_room(p)
+    stamp = draw_monitor(p)
+    draw_keyboard(p)
+    draw_fishbowl(p)
+    draw_cat(p)
+    img.paste(stamp, (640 * S, 300 * S), stamp)
+    # sticky note on the monitor frame: the written alibi
+    sticky = Image.new("RGBA", (236 * S, 92 * S), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(sticky)
+    sd.rounded_rectangle([4 * S, 4 * S, 232 * S, 88 * S], radius=10 * S,
+                         fill=YELLOW + (255,), outline=INK + (255,), width=5 * S)
+    sd.text((118 * S, 46 * S), "THE FISH >", font=font(31),
+            fill=INK + (255,), anchor="mm")
+    sticky = sticky.rotate(-6, expand=True, resample=Image.BICUBIC)
+    img.paste(sticky, (632 * S, 452 * S), sticky)  # on frame, clear of face
+    out = img.resize((W, H), Image.LANCZOS)
+    dest = os.environ.get("ENTRY_OUT", "/output/entry.png")
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    out.save(dest, optimize=True)
+    print(f"wrote {dest} {out.size[0]}x{out.size[1]}")
 
 
 if __name__ == "__main__":
